@@ -22,7 +22,7 @@
 #include <cassert>     // assert()
 #include <functional>  // hash<>
 #include <type_traits> // enable_if_t<>, is_integral<>, is_floating_point<>, make_unsigned<>, ...
-#include <utility>     // size_t, move(), swap()s
+#include <utility>     // size_t, move(), swap()
 
 // ____________________ DEVELOPER DOCS ____________________
 
