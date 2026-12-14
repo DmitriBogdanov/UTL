@@ -150,3 +150,11 @@ TEST_CASE_TEMPLATE("Arithmetic / Float", T, //
     // Explicit cast
     static_assert(static_cast<T>(Float{l}) == l);
 }
+
+TEST_CASE("Arithmetic / Hashing") {
+    using Int = utl::strong_type::Arithmetic<int, class IntTag>;
+    
+    constexpr auto x = Int{ 15 };
+    
+    CHECK( std::hash<Int>{}( x ) == std::hash<int>{}( x.get() ) );
+}

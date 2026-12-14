@@ -14,14 +14,15 @@
 #define utl_strong_type_headerguard
 
 #define UTL_STRONG_TYPE_VERSION_MAJOR 1
-#define UTL_STRONG_TYPE_VERSION_MINOR 0
-#define UTL_STRONG_TYPE_VERSION_PATCH 3
+#define UTL_STRONG_TYPE_VERSION_MINOR 1
+#define UTL_STRONG_TYPE_VERSION_PATCH 0
 
 // _______________________ INCLUDES _______________________
 
 #include <cassert>     // assert()
+#include <functional>  // hash<>
 #include <type_traits> // enable_if_t<>, is_integral<>, is_floating_point<>, make_unsigned<>, ...
-#include <utility>     // size_t, move(), swap()
+#include <utility>     // size_t, move(), swap()s
 
 // ____________________ DEVELOPER DOCS ____________________
 
@@ -447,6 +448,14 @@ constexpr void swap(Arithmetic<T, Tag> lhs, Arithmetic<T, Tag> rhs) noexcept {
 }
 
 } // namespace utl::strong_type::impl
+
+// 'std::hash<>' support for arithmetic
+template <class T, class Tag>
+struct std::hash<utl::strong_type::impl::Arithmetic<T, Tag>> {
+    [[nodiscard]] constexpr std::size_t operator()(const utl::strong_type::impl::Arithmetic<T, Tag>& value) noexcept {
+        return std::hash<T>{}(value.get());
+    }
+};
 
 // ______________________ PUBLIC API ______________________
 
