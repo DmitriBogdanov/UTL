@@ -15,7 +15,7 @@
 
 #define UTL_STRONG_TYPE_VERSION_MAJOR 1
 #define UTL_STRONG_TYPE_VERSION_MINOR 1
-#define UTL_STRONG_TYPE_VERSION_PATCH 0
+#define UTL_STRONG_TYPE_VERSION_PATCH 1
 
 // _______________________ INCLUDES _______________________
 
@@ -452,7 +452,8 @@ constexpr void swap(Arithmetic<T, Tag> lhs, Arithmetic<T, Tag> rhs) noexcept {
 // 'std::hash<>' support for arithmetic
 template <class T, class Tag>
 struct std::hash<utl::strong_type::impl::Arithmetic<T, Tag>> {
-    [[nodiscard]] constexpr std::size_t operator()(const utl::strong_type::impl::Arithmetic<T, Tag>& value) noexcept {
+    [[nodiscard]] constexpr std::size_t
+    operator()(const utl::strong_type::impl::Arithmetic<T, Tag>& value) const noexcept {
         return std::hash<T>{}(value.get());
     }
 };

@@ -4,7 +4,8 @@
 
 // _______________________ INCLUDES _______________________
 
-#include <cstdint> // int8_t, int16_t, int32_t, int64_t, ...
+#include <cstdint>       // int8_t, int16_t, int32_t, int64_t, ...
+#include <unordered_set> // unordered_set<>
 
 // ____________________ IMPLEMENTATION ____________________
 
@@ -157,4 +158,8 @@ TEST_CASE("Arithmetic / Hashing") {
     constexpr auto x = Int{ 15 };
     
     CHECK( std::hash<Int>{}( x ) == std::hash<int>{}( x.get() ) );
+    
+    std::unordered_set set{ x };
+    
+    CHECK( set.count( x ) );
 }
