@@ -22,7 +22,8 @@
 #include <array>            // array<>, size_t
 #include <charconv>         // to_chars(), from_chars(), errc
 #include <cmath>            // isfinite()
-#include <cstdint>          // uint8_t, uint16_t, uint32_t
+#include <cstdint>          // uint8_t, uint16_t, uint32_t, uint64_t
+#include <cstring>          // memcpy()
 #include <filesystem>       // create_directories()
 #include <fstream>          // ifstream, ofstream
 #include <initializer_list> // initializer_list<>
@@ -426,9 +427,18 @@ utl_json_type_trait_conjunction(
 enum class Format : std::uint8_t { PRETTY, MINIMIZED };
 
 class Node;
+struct Parser;
+template <bool prettify>
+inline void serialize_json_recursion(const Node& node, std::string& chars, unsigned int indent_level = 0,
+                                     bool skip_first_indent = false);
 inline void serialize_json_to_buffer(std::string& chars, const Node& node, Format format);
 
 class Node {
+    friend struct Parser;
+    template <bool prettify>
+    friend void serialize_json_recursion(const Node& node, std::string& chars, unsigned int indent_level,
+                                         bool skip_first_indent);
+
 public:
     using object_type = object_type_impl<Node>;
     using array_type  = array_type_impl<Node>;
@@ -529,14 +539,13 @@ public:
 
     [[nodiscard]] bool contains(std::string_view key) const {
         const auto& object = this->get_object();
-        const auto  it     = object.find(std::string(key));
-        return it != object.end();
+        return object.find(key) != object.end();
     }
 
     template <class T>
     [[nodiscard]] const T& value_or(std::string_view key, const T& else_value) const {
         const auto& object = this->get_object();
-        const auto  it     = object.find(std::string(key));
+        const auto  it     = object.find(key);
         if (it != object.end()) return it->second.get<T>();
         return else_value;
         // same thing as 'this->contains(key) ? json.at(key).get<T>() : else_value' but without a second map lookup
@@ -705,16 +714,16 @@ public:
         *this = value;
     }
 
-    Node(const object_type& value) { this->data = value; }
-    Node(object_type&& value) { this->data = std::move(value); }
-    Node(const array_type& value) { this->data = value; }
-    Node(array_type&& value) { this->data = std::move(value); }
-    Node(std::string_view value) { this->data = string_type(value); }
-    Node(const string_type& value) { this->data = value; }
-    Node(string_type&& value) { this->data = std::move(value); }
-    Node(number_type value) { this->data = value; }
-    Node(bool_type value) { this->data = value; }
-    Node(null_type value) { this->data = value; }
+    Node(const object_type& value) : data(value) {}
+    Node(object_type&& value) : data(std::move(value)) {}
+    Node(const array_type& value) : data(value) {}
+    Node(array_type&& value) : data(std::move(value)) {}
+    Node(std::string_view value) : data(std::in_place_type<string_type>, value) {}
+    Node(const string_type& value) : data(value) {}
+    Node(string_type&& value) : data(std::move(value)) {}
+    Node(number_type value) noexcept : data(value) {}
+    Node(bool_type value) noexcept : data(value) {}
+    Node(null_type value) noexcept : data(value) {}
 
     // --- JSON Serializing public API ---
     // -----------------------------------
@@ -833,6 +842,63 @@ constexpr std::array<bool, number_of_char_values> lookup_whitespace_chars = [] {
     return res;
 }();
 
+// Lookup table marking bytes that terminate a plain JSON string run:
+// ASCII control characters (0x00..0x1F), double quote ('"'), and backslash ('\\').
+// Every character requiring escaping during serialization is also in this set.
+constexpr std::array<bool, number_of_char_values> lookup_string_special_chars = [] {
+    std::array<bool, number_of_char_values> res{};
+    for (std::uint8_t i = 0; i < 0x20; ++i) res[i] = true;
+    res[u8('"')]  = true;
+    res[u8('\\')] = true;
+    return res;
+}();
+
+// Scans 'data[pos..size)' for the first byte in {0x00..0x1F, '"', '\\'}, returning 'size' if none is found.
+//
+// SWAR derivation (for an 8-byte word 'w' with byte lanes b_0..b_7 in [0, 255]):
+//   - For threshold c in {0x01, 0x20}: '((w - rep(c)) & ~w) & 0x8080...' is 0 iff every lane satisfies b_k >= c.
+//     If every b_k >= c, subtraction generates no cross-byte borrow, so each lane is (b_k - c); when b_k < 0x80
+//     bit 7 of (b_k - c) is 0, and when b_k >= 0x80 bit 7 of ~b_k is 0. Conversely, at the lowest lane k with
+//     b_k < c < 0x80 there is no incoming borrow, so (b_k - c) wraps into [0xE0, 0xFF] (bit 7 = 1) and ~b_k has
+//     bit 7 = 1, forcing the masked word non-zero.
+//   - Applying c = 0x20 to 'w' detects control bytes (< 0x20); applying c = 0x01 to 'w ^ rep(0x22)' and
+//     'w ^ rep(0x5C)' detects '"' and '\\'. Testing only the combined mask against zero and falling back to
+//     byte-by-byte inspection on a hit keeps the scan portable across both little-endian and big-endian targets.
+[[nodiscard]] inline std::size_t scan_plain_json_string(const char* data, std::size_t pos, std::size_t size) noexcept {
+    // 2-byte scalar peel avoids SWAR setup overhead on very short or densely-escaped strings.
+    if (pos < size) {
+        if (lookup_string_special_chars[u8(data[pos])]) return pos;
+        ++pos;
+    }
+    if (pos < size) {
+        if (lookup_string_special_chars[u8(data[pos])]) return pos;
+        ++pos;
+    }
+
+    constexpr std::uint64_t mask_hi1   = 0x8080808080808080ULL;
+    constexpr std::uint64_t rep_01     = 0x0101010101010101ULL;
+    constexpr std::uint64_t rep_20     = 0x2020202020202020ULL;
+    constexpr std::uint64_t rep_quote  = 0x2222222222222222ULL;
+    constexpr std::uint64_t rep_bslash = 0x5C5C5C5C5C5C5C5CULL;
+
+    while (pos + 8 <= size) {
+        std::uint64_t word;
+        std::memcpy(&word, data + pos, sizeof(word));
+
+        const std::uint64_t bad_ctrl = (word - rep_20) & ~word;
+        const std::uint64_t xq       = word ^ rep_quote;
+        const std::uint64_t bad_q    = (xq - rep_01) & ~xq;
+        const std::uint64_t xb       = word ^ rep_bslash;
+        const std::uint64_t bad_b    = (xb - rep_01) & ~xb;
+
+        if (((bad_ctrl | bad_q | bad_b) & mask_hi1) != 0) break;
+        pos += 8;
+    }
+
+    while (pos < size && !lookup_string_special_chars[u8(data[pos])]) ++pos;
+    return pos;
+}
+
 // Lookup table used to get an appropriate char for the escaped char in a 2-char JSON escape sequence.
 constexpr std::array<char, number_of_char_values> lookup_parsed_escaped_chars = [] {
     std::array<char, number_of_char_values> res{};
@@ -902,6 +968,9 @@ constexpr unsigned int default_recursion_limit = 100;
 
 struct Parser {
     const std::string& chars;
+    const char*        data;
+    std::size_t        size;
+    std::size_t        cursor = 0;
     unsigned int       recursion_limit;
     unsigned int       recursion_depth = 0;
     // we track recursion depth to handle stack allocation errors
@@ -911,69 +980,74 @@ struct Parser {
     // dynamic allocation errors can be handled with regular exceptions through std::bad_alloc
 
     Parser() = delete;
-    Parser(const std::string& chars, unsigned int& recursion_limit) : chars(chars), recursion_limit(recursion_limit) {}
+    Parser(const std::string& chars, unsigned int recursion_limit)
+        : chars(chars), data(chars.data()), size(chars.size()), recursion_limit(recursion_limit) {}
 
-    std::size_t skip_nonsignificant_whitespace(std::size_t cursor) {
+    void skip_nonsignificant_whitespace() {
         using namespace std::string_literals;
 
-        while (cursor < this->chars.size()) {
-            if (!lookup_whitespace_chars[u8(this->chars[cursor])]) return cursor;
-            ++cursor;
+        if (this->cursor < this->size && !lookup_whitespace_chars[u8(this->data[this->cursor])]) return;
+
+        while (this->cursor < this->size) {
+            if (!lookup_whitespace_chars[u8(this->data[this->cursor])]) return;
+            ++this->cursor;
         }
 
-        throw std::runtime_error("JSON parser reached the end of buffer at pos "s + std::to_string(cursor) +
+        throw std::runtime_error("JSON parser reached the end of buffer at pos "s + std::to_string(this->cursor) +
                                  " while skipping insignificant whitespace segment."s +
-                                 pretty_error(cursor, this->chars));
+                                 pretty_error(this->cursor, this->chars));
     }
 
-    std::pair<std::size_t, Node> parse_node(std::size_t cursor) {
+    void parse_node(Node& out) {
         using namespace std::string_literals;
 
         // Node selector assumes it is starting at a significant symbol
         // which is the first symbol of the node to be parsed
 
-        const char c = this->chars[cursor];
+        const char c = this->data[this->cursor];
 
         // Assuming valid JSON, we can determine node type based on a single first character
         if (c == '{') {
-            return this->parse_object(cursor);
+            this->parse_object(out);
         } else if (c == '[') {
-            return this->parse_array(cursor);
+            this->parse_array(out);
         } else if (c == '"') {
-            return this->parse_string(cursor);
+            this->parse_string(out.data.emplace<String>());
         } else if (('0' <= c && c <= '9') || (c == '-')) {
-            return this->parse_number(cursor);
+            out.data.emplace<Number>(this->parse_number());
         } else if (c == 't') {
-            return this->parse_true(cursor);
+            out.data.emplace<Bool>(this->parse_true());
         } else if (c == 'f') {
-            return this->parse_false(cursor);
+            out.data.emplace<Bool>(this->parse_false());
         } else if (c == 'n') {
-            return this->parse_null(cursor);
+            this->parse_null();
+        } else {
+            throw std::runtime_error("JSON node selector encountered unexpected marker symbol {"s +
+                                     this->data[this->cursor] + "} at pos "s + std::to_string(this->cursor) +
+                                     " (should be one of {0123456789{[\"tfn})."s +
+                                     pretty_error(this->cursor, this->chars));
         }
-        throw std::runtime_error("JSON node selector encountered unexpected marker symbol {"s + this->chars[cursor] +
-                                 "} at pos "s + std::to_string(cursor) + " (should be one of {0123456789{[\"tfn})."s +
-                                 pretty_error(cursor, this->chars));
 
         // Note: using a lookup table instead of an 'if' chain doesn't seem to offer any performance benefits here
     }
 
-    std::size_t parse_object_pair(std::size_t cursor, Object& parent) {
+    void parse_object_pair(Object& parent) {
         using namespace std::string_literals;
 
         // Object pair parser assumes it is starting at a '"'
 
         // Parse pair key
         std::string key; // allocating a string here is fine since we will 'std::move()' it into a map key
-        std::tie(cursor, key) = this->parse_string(cursor);
+        this->parse_string(key);
 
         // Handle stuff in-between
-        cursor = this->skip_nonsignificant_whitespace(cursor);
-        if (this->chars[cursor] != ':')
-            throw std::runtime_error("JSON object node encountered unexpected symbol {"s + this->chars[cursor] +
-                                     "} after the pair key at pos "s + std::to_string(cursor) + " (should be {:})."s +
-                                     pretty_error(cursor, this->chars));
-        ++cursor; // move past the colon ':'
-        cursor = this->skip_nonsignificant_whitespace(cursor);
+        this->skip_nonsignificant_whitespace();
+        if (this->data[this->cursor] != ':')
+            throw std::runtime_error("JSON object node encountered unexpected symbol {"s + this->data[this->cursor] +
+                                     "} after the pair key at pos "s + std::to_string(this->cursor) +
+                                     " (should be {:})."s + pretty_error(this->cursor, this->chars));
+        ++this->cursor; // move past the colon ':'
+        this->skip_nonsignificant_whitespace();
 
         // Parse pair value
         if (++this->recursion_depth > this->recursion_limit)
@@ -982,8 +1056,15 @@ struct Parser {
                                      ". If stated depth wasn't caused by an invalid input, "s +
                                      "recursion limit can be increased in the parser."s);
 
-        Node value;
-        std::tie(cursor, value) = this->parse_node(cursor);
+        // Construct the value node directly inside the map slot to avoid temporary Node move-assignments.
+        // Duplicate keys keep the first value (matching 'try_emplace') while still validating the skipped value.
+        auto [it, inserted] = parent.try_emplace(std::move(key));
+        if (inserted) {
+            this->parse_node(it->second);
+        } else {
+            Node discarded;
+            this->parse_node(discarded);
+        }
 
         --this->recursion_depth;
 
@@ -1017,27 +1098,23 @@ struct Parser {
         // Note 4:
         // 'parent.emplace_hint(parent.end(), ...)' can drastically speed up parsing of sorted JSON objects, however
         // since most JSONs in the wild aren't sorted we will resort to a more generic option of regular '.emplace()'
-
-        parent.try_emplace(std::move(key), std::move(value));
-
-        return cursor;
     }
 
-    std::pair<std::size_t, Object> parse_object(std::size_t cursor) {
+    void parse_object(Node& out) {
         using namespace std::string_literals;
 
-        ++cursor; // move past the opening brace '{'
+        ++this->cursor; // move past the opening brace '{'
 
         // Empty object that will accumulate child nodes as we parse them
-        Object object_value;
+        auto& object_value = out.data.emplace<Object>();
 
         // Handle 1st pair
-        cursor = this->skip_nonsignificant_whitespace(cursor);
-        if (this->chars[cursor] != '}') {
-            cursor = this->parse_object_pair(cursor, object_value);
+        this->skip_nonsignificant_whitespace();
+        if (this->data[this->cursor] != '}') {
+            this->parse_object_pair(object_value);
         } else {
-            ++cursor; // move past the closing brace '}'
-            return {cursor, std::move(object_value)};
+            ++this->cursor; // move past the closing brace '}'
+            return;
         }
 
         // Handle other pairs
@@ -1054,29 +1131,29 @@ struct Parser {
         // Doing so also has a benefit of inherently adding comma-presense validation which we would have
         // to do manually otherwise.
 
-        while (cursor < this->chars.size()) {
-            cursor       = this->skip_nonsignificant_whitespace(cursor);
-            const char c = this->chars[cursor];
+        while (this->cursor < this->size) {
+            this->skip_nonsignificant_whitespace();
+            const char c = this->data[this->cursor];
 
             if (c == ',') {
-                ++cursor; // move past the comma ','
-                cursor = this->skip_nonsignificant_whitespace(cursor);
-                cursor = this->parse_object_pair(cursor, object_value);
+                ++this->cursor; // move past the comma ','
+                this->skip_nonsignificant_whitespace();
+                this->parse_object_pair(object_value);
             } else if (c == '}') {
-                ++cursor; // move past the closing brace '}'
-                return {cursor, std::move(object_value)};
+                ++this->cursor; // move past the closing brace '}'
+                return;
             } else {
                 throw std::runtime_error(
                     "JSON array node could not find comma {,} or object ending symbol {}} after the element at pos "s +
-                    std::to_string(cursor) + "."s + pretty_error(cursor, this->chars));
+                    std::to_string(this->cursor) + "."s + pretty_error(this->cursor, this->chars));
             }
         }
 
         throw std::runtime_error("JSON object node reached the end of buffer while parsing object contents." +
-                                 pretty_error(cursor, this->chars));
+                                 pretty_error(this->cursor, this->chars));
     }
 
-    std::size_t parse_array_element(std::size_t cursor, Array& parent) {
+    void parse_array_element(Array& parent) {
         using namespace std::string_literals;
 
         // Array element parser assumes it is starting at the first symbol of some JSON node
@@ -1088,55 +1165,50 @@ struct Parser {
                                      ". If stated depth wasn't caused by an invalid input, "s +
                                      "recursion limit can be increased with json::set_recursion_limit()."s);
 
-        Node value;
-        std::tie(cursor, value) = this->parse_node(cursor);
+        this->parse_node(parent.emplace_back());
 
         --this->recursion_depth;
-
-        parent.emplace_back(std::move(value));
-
-        return cursor;
     }
 
-    std::pair<std::size_t, Array> parse_array(std::size_t cursor) {
+    void parse_array(Node& out) {
         using namespace std::string_literals;
 
-        ++cursor; // move past the opening bracket '['
+        ++this->cursor; // move past the opening bracket '['
 
         // Empty array that will accumulate child nodes as we parse them
-        Array array_value;
+        auto& array_value = out.data.emplace<Array>();
 
         // Handle 1st pair
-        cursor = this->skip_nonsignificant_whitespace(cursor);
-        if (this->chars[cursor] != ']') {
-            cursor = this->parse_array_element(cursor, array_value);
+        this->skip_nonsignificant_whitespace();
+        if (this->data[this->cursor] != ']') {
+            this->parse_array_element(array_value);
         } else {
-            ++cursor; // move past the closing bracket ']'
-            return {cursor, std::move(array_value)};
+            ++this->cursor; // move past the closing bracket ']'
+            return;
         }
 
         // Handle other pairs
         // (the exact same way we do with objects, see the note here)
-        while (cursor < this->chars.size()) {
-            cursor       = this->skip_nonsignificant_whitespace(cursor);
-            const char c = this->chars[cursor];
+        while (this->cursor < this->size) {
+            this->skip_nonsignificant_whitespace();
+            const char c = this->data[this->cursor];
 
             if (c == ',') {
-                ++cursor; // move past the comma ','
-                cursor = this->skip_nonsignificant_whitespace(cursor);
-                cursor = this->parse_array_element(cursor, array_value);
+                ++this->cursor; // move past the comma ','
+                this->skip_nonsignificant_whitespace();
+                this->parse_array_element(array_value);
             } else if (c == ']') {
-                ++cursor; // move past the closing bracket ']'
-                return {cursor, std::move(array_value)};
+                ++this->cursor; // move past the closing bracket ']'
+                return;
             } else {
                 throw std::runtime_error(
                     "JSON array node could not find comma {,} or array ending symbol {]} after the element at pos "s +
-                    std::to_string(cursor) + "."s + pretty_error(cursor, this->chars));
+                    std::to_string(this->cursor) + "."s + pretty_error(this->cursor, this->chars));
             }
         }
 
         throw std::runtime_error("JSON array node reached the end of buffer while parsing object contents." +
-                                 pretty_error(cursor, this->chars));
+                                 pretty_error(this->cursor, this->chars));
     }
 
     inline std::size_t parse_escaped_unicode_codepoint(std::size_t cursor, std::string& string_value) {
@@ -1229,13 +1301,12 @@ struct Parser {
         }
     }
 
-    std::pair<std::size_t, String> parse_string(std::size_t cursor) {
+    void parse_string(std::string& string_value) {
         using namespace std::string_literals;
 
-        // Empty string that will accumulate characters as we parse them
-        std::string string_value;
-
-        ++cursor; // move past the opening quote '"'
+        const char* const data   = this->data;
+        const std::size_t size   = this->size;
+        std::size_t       cursor = this->cursor + 1; // move past the opening quote '"'
 
         // Serialize string while handling escape sequences.
         //
@@ -1243,28 +1314,35 @@ struct Parser {
         // which is why we 'buffer' appends by keeping track of 'segment_start' and 'cursor', and appending
         // whole chunks of the buffer to 'string_value' when we encounter an escape sequence or end of the string.
         //
-        for (std::size_t segment_start = cursor; cursor < this->chars.size(); ++cursor) {
-            const char c = this->chars[cursor];
+        for (std::size_t segment_start = cursor; cursor < size; ++cursor) {
+            cursor = scan_plain_json_string(data, cursor, size);
+            if (cursor >= size) break;
+
+            const char c = data[cursor];
 
             // Reached the end of the string
             if (c == '"') {
-                string_value.append(this->chars.data() + segment_start, cursor - segment_start);
-                ++cursor; // move past the closing quote '"'
-                return {cursor, std::move(string_value)};
+                if (string_value.empty()) {
+                    string_value.assign(data + segment_start, cursor - segment_start);
+                } else {
+                    string_value.append(data + segment_start, cursor - segment_start);
+                }
+                this->cursor = cursor + 1; // move past the closing quote '"'
+                return;
             }
             // Handle escape sequences inside the string
             else if (c == '\\') {
                 ++cursor; // move past the backslash '\'
 
-                string_value.append(this->chars.data() + segment_start, cursor - segment_start - 1);
+                string_value.append(data + segment_start, cursor - segment_start - 1);
                 // can't buffer more than that since we have to insert special characters now
 
-                if (cursor >= this->chars.size())
+                if (cursor >= size)
                     throw std::runtime_error("JSON string node reached the end of buffer while"s +
                                              "parsing an escape sequence at pos "s + std::to_string(cursor) + "."s +
                                              pretty_error(cursor, this->chars));
 
-                const char escaped_char = this->chars[cursor];
+                const char escaped_char = data[cursor];
 
                 // 2-character escape sequences
                 if (const char replacement_char = lookup_parsed_escaped_chars[u8(escaped_char)]) {
@@ -1300,13 +1378,13 @@ struct Parser {
                                  pretty_error(cursor, this->chars));
     }
 
-    std::pair<std::size_t, Number> parse_number(std::size_t cursor) {
+    Number parse_number() {
         using namespace std::string_literals;
 
         Number number_value;
 
-        const auto [numer_end_ptr, error_code] = available_from_chars_impl(
-            this->chars.data() + cursor, this->chars.data() + this->chars.size(), number_value);
+        const auto [numer_end_ptr, error_code] =
+            available_from_chars_impl(this->data + this->cursor, this->data + this->size, number_value);
 
         // Note:
         // std::from_chars() converts the first complete number it finds in the string,
@@ -1317,78 +1395,85 @@ struct Parser {
             // even though it does not appear in the enumerator list (which starts at 1)
             if (error_code == std::errc::invalid_argument)
                 throw std::runtime_error("JSON number node could not be parsed as a number at pos "s +
-                                         std::to_string(cursor) + "."s + pretty_error(cursor, this->chars));
+                                         std::to_string(this->cursor) + "."s +
+                                         pretty_error(this->cursor, this->chars));
             else if (error_code == std::errc::result_out_of_range)
                 throw std::runtime_error(
                     "JSON number node parsed to number larger than its possible binary representation at pos "s +
-                    std::to_string(cursor) + "."s + pretty_error(cursor, this->chars));
+                    std::to_string(this->cursor) + "."s + pretty_error(this->cursor, this->chars));
         }
 
-        return {numer_end_ptr - this->chars.data(), number_value};
+        this->cursor = static_cast<std::size_t>(numer_end_ptr - this->data);
+        return number_value;
     }
 
-    std::pair<std::size_t, Bool> parse_true(std::size_t cursor) {
+    Bool parse_true() {
         using namespace std::string_literals;
         constexpr std::size_t token_length = 4;
 
-        if (cursor + token_length > this->chars.size())
+        if (this->cursor + token_length > this->size)
             throw std::runtime_error("JSON bool node reached the end of buffer while parsing {true}." +
-                                     pretty_error(cursor, this->chars));
+                                     pretty_error(this->cursor, this->chars));
 
-        const bool parsed_correctly =         //
-            this->chars[cursor + 0] == 't' && //
-            this->chars[cursor + 1] == 'r' && //
-            this->chars[cursor + 2] == 'u' && //
-            this->chars[cursor + 3] == 'e';   //
+        const char* const p = this->data + this->cursor;
+        const bool parsed_correctly = //
+            p[0] == 't' &&            //
+            p[1] == 'r' &&            //
+            p[2] == 'u' &&            //
+            p[3] == 'e';              //
 
         if (!parsed_correctly)
-            throw std::runtime_error("JSON bool node could not parse {true} at pos "s + std::to_string(cursor) + "."s +
-                                     pretty_error(cursor, this->chars));
+            throw std::runtime_error("JSON bool node could not parse {true} at pos "s +
+                                     std::to_string(this->cursor) + "."s + pretty_error(this->cursor, this->chars));
 
-        return {cursor + token_length, Bool(true)};
+        this->cursor += token_length;
+        return Bool(true);
     }
 
-    std::pair<std::size_t, Bool> parse_false(std::size_t cursor) {
+    Bool parse_false() {
         using namespace std::string_literals;
         constexpr std::size_t token_length = 5;
 
-        if (cursor + token_length > this->chars.size())
+        if (this->cursor + token_length > this->size)
             throw std::runtime_error("JSON bool node reached the end of buffer while parsing {false}." +
-                                     pretty_error(cursor, this->chars));
+                                     pretty_error(this->cursor, this->chars));
 
-        const bool parsed_correctly =         //
-            this->chars[cursor + 0] == 'f' && //
-            this->chars[cursor + 1] == 'a' && //
-            this->chars[cursor + 2] == 'l' && //
-            this->chars[cursor + 3] == 's' && //
-            this->chars[cursor + 4] == 'e';   //
+        const char* const p = this->data + this->cursor;
+        const bool parsed_correctly = //
+            p[0] == 'f' &&            //
+            p[1] == 'a' &&            //
+            p[2] == 'l' &&            //
+            p[3] == 's' &&            //
+            p[4] == 'e';              //
 
         if (!parsed_correctly)
-            throw std::runtime_error("JSON bool node could not parse {false} at pos "s + std::to_string(cursor) + "."s +
-                                     pretty_error(cursor, this->chars));
+            throw std::runtime_error("JSON bool node could not parse {false} at pos "s +
+                                     std::to_string(this->cursor) + "."s + pretty_error(this->cursor, this->chars));
 
-        return {cursor + token_length, Bool(false)};
+        this->cursor += token_length;
+        return Bool(false);
     }
 
-    std::pair<std::size_t, Null> parse_null(std::size_t cursor) {
+    void parse_null() {
         using namespace std::string_literals;
         constexpr std::size_t token_length = 4;
 
-        if (cursor + token_length > this->chars.size())
+        if (this->cursor + token_length > this->size)
             throw std::runtime_error("JSON null node reached the end of buffer while parsing {null}." +
-                                     pretty_error(cursor, this->chars));
+                                     pretty_error(this->cursor, this->chars));
 
-        const bool parsed_correctly =         //
-            this->chars[cursor + 0] == 'n' && //
-            this->chars[cursor + 1] == 'u' && //
-            this->chars[cursor + 2] == 'l' && //
-            this->chars[cursor + 3] == 'l';   //
+        const char* const p = this->data + this->cursor;
+        const bool parsed_correctly = //
+            p[0] == 'n' &&            //
+            p[1] == 'u' &&            //
+            p[2] == 'l' &&            //
+            p[3] == 'l';              //
 
         if (!parsed_correctly)
-            throw std::runtime_error("JSON null node could not parse {null} at pos "s + std::to_string(cursor) + "."s +
-                                     pretty_error(cursor, this->chars));
+            throw std::runtime_error("JSON null node could not parse {null} at pos "s +
+                                     std::to_string(this->cursor) + "."s + pretty_error(this->cursor, this->chars));
 
-        return {cursor + token_length, Null()};
+        this->cursor += token_length;
     }
 };
 
@@ -1398,8 +1483,8 @@ struct Parser {
 // ==============================
 
 template <bool prettify>
-inline void serialize_json_recursion(const Node& node, std::string& chars, unsigned int indent_level = 0,
-                                     bool skip_first_indent = false) {
+inline void serialize_json_recursion(const Node& node, std::string& chars, unsigned int indent_level,
+                                     bool skip_first_indent) {
     using namespace std::string_literals;
     constexpr std::size_t indent_level_size = 4;
     const std::size_t     indent_size       = indent_level_size * indent_level;
@@ -1433,135 +1518,141 @@ inline void serialize_json_recursion(const Node& node, std::string& chars, unsig
     if constexpr (prettify)
         if (!skip_first_indent) chars.append(indent_size, ' ');
 
-    // JSON Object
-    if (node.is_object()) {
-        const auto& object_value = node.get_object();
+    // Dispatch once on Node::variant_type alternative index:
+    // 0: Null, 1: Object, 2: Array, 3: String, 4: Number, 5: Bool
+    switch (node.data.index()) {
+        // JSON Object
+        case 1: {
+            const auto& object_value = *std::get_if<Object>(&node.data);
 
-        // Skip all logic for empty objects
-        if (object_value.empty()) {
-            chars += "{}";
+            // Skip all logic for empty objects
+            if (object_value.empty()) {
+                chars.append("{}", 2);
+                return;
+            }
+
+            if constexpr (prettify) chars.append("{\n", 2);
+            else chars.push_back('{');
+
+            for (auto it = object_value.cbegin();;) {
+                if constexpr (prettify) chars.append(indent_size + indent_level_size, ' ');
+                // Key
+                chars.push_back('"');
+                chars.append(it->first);
+                if constexpr (prettify) chars.append("\": ", 3);
+                else chars.append("\":", 2);
+                // Value
+                serialize_json_recursion<prettify>(it->second, chars, indent_level + 1, true);
+                // Comma
+                if (++it != object_value.cend()) { // prevents trailing comma
+                    if constexpr (prettify) chars.append(",\n", 2);
+                    else chars.push_back(',');
+                } else {
+                    if constexpr (prettify) chars.push_back('\n');
+                    break;
+                }
+            }
+
+            if constexpr (prettify) chars.append(indent_size, ' ');
+            chars.push_back('}');
             return;
         }
+        // JSON Array
+        case 2: {
+            const auto& array_value = *std::get_if<Array>(&node.data);
 
-        chars += '{';
-        if constexpr (prettify) chars += '\n';
-
-        for (auto it = object_value.cbegin();;) {
-            if constexpr (prettify) chars.append(indent_size + indent_level_size, ' ');
-            // Key
-            chars += '"';
-            chars += it->first;
-            if constexpr (prettify) chars += "\": ";
-            else chars += "\":";
-            // Value
-            serialize_json_recursion<prettify>(it->second, chars, indent_level + 1, true);
-            // Comma
-            if (++it != object_value.cend()) { // prevents trailing comma
-                chars += ',';
-                if constexpr (prettify) chars += '\n';
-            } else {
-                if constexpr (prettify) chars += '\n';
-                break;
+            // Skip all logic for empty arrays
+            if (array_value.empty()) {
+                chars.append("[]", 2);
+                return;
             }
-        }
 
-        if constexpr (prettify) chars.append(indent_size, ' ');
-        chars += '}';
-    }
-    // JSON Array
-    else if (node.is_array()) {
-        const auto& array_value = node.get_array();
+            if constexpr (prettify) chars.append("[\n", 2);
+            else chars.push_back('[');
 
-        // Skip all logic for empty arrays
-        if (array_value.empty()) {
-            chars += "[]";
+            for (auto it = array_value.cbegin();;) {
+                // Node
+                serialize_json_recursion<prettify>(*it, chars, indent_level + 1);
+                // Comma
+                if (++it != array_value.cend()) { // prevents trailing comma
+                    if constexpr (prettify) chars.append(",\n", 2);
+                    else chars.push_back(',');
+                } else {
+                    if constexpr (prettify) chars.push_back('\n');
+                    break;
+                }
+            }
+            if constexpr (prettify) chars.append(indent_size, ' ');
+            chars.push_back(']');
             return;
         }
+        // String
+        case 3: {
+            const auto&       string_value = *std::get_if<String>(&node.data);
+            const char* const str_data     = string_value.data();
+            const std::size_t str_size     = string_value.size();
 
-        chars += '[';
-        if constexpr (prettify) chars += '\n';
+            chars.push_back('"');
 
-        for (auto it = array_value.cbegin();;) {
-            // Node
-            serialize_json_recursion<prettify>(*it, chars, indent_level + 1);
-            // Comma
-            if (++it != array_value.cend()) { // prevents trailing comma
-                chars += ',';
-                if constexpr (prettify) chars += '\n';
+            // Serialize string while handling escape sequences.
+            // Plain runs are skipped with 'scan_plain_json_string()' and appended in chunks.
+            std::size_t segment_start = 0;
+            for (std::size_t i = 0; i < str_size; ++i) {
+                i = scan_plain_json_string(str_data, i, str_size);
+                if (i >= str_size) break;
+                if (const char escaped_char_replacement = lookup_serialized_escaped_chars[u8(str_data[i])]) {
+                    chars.append(str_data + segment_start, i - segment_start);
+                    const char esc[2] = {'\\', escaped_char_replacement};
+                    chars.append(esc, 2);
+                    segment_start = i + 1; // skip over the "actual" technical character in the string
+                }
+            }
+            chars.append(str_data + segment_start, str_size - segment_start);
+
+            chars.push_back('"');
+            return;
+        }
+        // Number
+        case 4: {
+            const auto number_value = *std::get_if<Number>(&node.data);
+
+            constexpr int max_exponent = std::numeric_limits<Number>::max_exponent10;
+            constexpr int max_digits =
+                4 + std::numeric_limits<Number>::max_digits10 + std::max(2, log10_ceil(max_exponent));
+            // should be the smallest buffer size to account for all possible 'std::to_chars()' outputs,
+            // see [https://stackoverflow.com/questions/68472720/stdto-chars-minimal-floating-point-buffer-size]
+
+            std::array<char, max_digits> buffer;
+
+            const auto [number_end_ptr, error_code] =
+                std::to_chars(buffer.data(), buffer.data() + buffer.size(), number_value);
+
+            if (error_code != std::errc{})
+                throw std::runtime_error(
+                    "JSON serializing encountered std::to_chars() formatting error while serializing value {"s +
+                    std::to_string(number_value) + "}."s);
+
+            // Save NaN/Inf cases as strings, since JSON spec doesn't include IEEE 754.
+            // (!) May result in non-homogenous arrays like [ 1.0, "inf" , 3.0, 4.0, "nan" ]
+            if (std::isfinite(number_value)) {
+                chars.append(buffer.data(), static_cast<std::size_t>(number_end_ptr - buffer.data()));
             } else {
-                if constexpr (prettify) chars += '\n';
-                break;
+                chars.push_back('"');
+                chars.append(buffer.data(), static_cast<std::size_t>(number_end_ptr - buffer.data()));
+                chars.push_back('"');
             }
+            return;
         }
-        if constexpr (prettify) chars.append(indent_size, ' ');
-        chars += ']';
-    }
-    // String
-    else if (node.is_string()) {
-        const auto& string_value = node.get_string();
-
-        chars += '"';
-
-        // Serialize string while handling escape sequences.
-        /// Without escape sequences we could just do 'chars += string_value'.
-        //
-        // Since appending individual characters is ~twice as slow as appending the whole string, we use a
-        // "buffered" way of appending, appending whole segments up to the currently escaped char.
-        // Strings with no escaped chars get appended in a single call.
-        //
-        std::size_t segment_start = 0;
-        for (std::size_t i = 0; i < string_value.size(); ++i) {
-            if (const char escaped_char_replacement = lookup_serialized_escaped_chars[u8(string_value[i])]) {
-                chars.append(string_value.data() + segment_start, i - segment_start);
-                chars += '\\';
-                chars += escaped_char_replacement;
-                segment_start = i + 1; // skip over the "actual" technical character in the string
-            }
+        // Bool
+        case 5: {
+            const auto bool_value = *std::get_if<Bool>(&node.data);
+            if (bool_value) chars.append("true", 4);
+            else chars.append("false", 5);
+            return;
         }
-        chars.append(string_value.data() + segment_start, string_value.size() - segment_start);
-
-        chars += '"';
-    }
-    // Number
-    else if (node.is_number()) {
-        const auto& number_value = node.get_number();
-
-        constexpr int max_exponent = std::numeric_limits<Number>::max_exponent10;
-        constexpr int max_digits =
-            4 + std::numeric_limits<Number>::max_digits10 + std::max(2, log10_ceil(max_exponent));
-        // should be the smallest buffer size to account for all possible 'std::to_chars()' outputs,
-        // see [https://stackoverflow.com/questions/68472720/stdto-chars-minimal-floating-point-buffer-size]
-
-        std::array<char, max_digits> buffer;
-
-        const auto [number_end_ptr, error_code] =
-            std::to_chars(buffer.data(), buffer.data() + buffer.size(), number_value);
-
-        if (error_code != std::errc{})
-            throw std::runtime_error(
-                "JSON serializing encountered std::to_chars() formatting error while serializing value {"s +
-                std::to_string(number_value) + "}."s);
-
-        const std::string_view number_string(buffer.data(), number_end_ptr - buffer.data());
-
-        // Save NaN/Inf cases as strings, since JSON spec doesn't include IEEE 754.
-        // (!) May result in non-homogenous arrays like [ 1.0, "inf" , 3.0, 4.0, "nan" ]
-        if (std::isfinite(number_value)) {
-            chars.append(buffer.data(), number_end_ptr - buffer.data());
-        } else {
-            chars += '"';
-            chars.append(buffer.data(), number_end_ptr - buffer.data());
-            chars += '"';
-        }
-    }
-    // Bool
-    else if (node.is_bool()) {
-        const auto& bool_value = node.get_bool();
-        chars += (bool_value ? "true" : "false");
-    }
-    // Null
-    else if (node.is_null()) {
-        chars += "null";
+        // Null
+        case 0:
+        default: chars.append("null", 4); return;
     }
 }
 
@@ -1576,22 +1667,20 @@ inline void serialize_json_to_buffer(std::string& chars, const Node& node, Forma
 
 [[nodiscard]] inline Node from_string(const std::string& chars,
                                       unsigned int       recursion_limit = default_recursion_limit) {
-    Parser            parser(chars, recursion_limit);
-    const std::size_t json_start = parser.skip_nonsignificant_whitespace(0); // skip leading whitespace
-    auto [end_cursor, node]      = parser.parse_node(json_start); // starts parsing recursively from the root node
+    Parser parser(chars, recursion_limit);
+    parser.skip_nonsignificant_whitespace(); // skip leading whitespace
+    Node node;
+    parser.parse_node(node); // starts parsing recursively from the root node
 
     // Check for invalid trailing symbols
     using namespace std::string_literals;
 
-    for (auto cursor = end_cursor; cursor < chars.size(); ++cursor)
+    for (auto cursor = parser.cursor; cursor < chars.size(); ++cursor)
         if (!lookup_whitespace_chars[u8(chars[cursor])])
             throw std::runtime_error("Invalid trailing symbols encountered after the root JSON node at pos "s +
                                      std::to_string(cursor) + "."s + pretty_error(cursor, chars));
 
-    return std::move(node); // implicit tuple blocks copy elision, we have to move() manually
-
-    // Note: Some code analyzers detect 'return std::move(node)' as a performance issue, it is
-    //       not, NOT having 'std::move()' on the other hand is very much a performance issue
+    return node;
 }
 [[nodiscard]] inline Node from_file(const std::string& filepath,
                                     unsigned int       recursion_limit = default_recursion_limit) {
